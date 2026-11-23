@@ -151,8 +151,18 @@ jobs:
           set -euo pipefail
           echo "RESULT sticky_mount_$COMMIT $(awk -v a="$T0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }') s mounted=$MOUNTED source=$SOURCE generation=${GENERATION:-none}"
           d="$HOME/.cache/checkout-probe"
+          # Where the mount is visible: this job's mount namespace vs the guest-agent's.
+          ga=$(systemctl show -p MainPID --value guest-agent.service || true)
+          echo "job mntns: $(readlink /proc/self/ns/mnt)"
+          echo "pid1 mntns: $(sudo readlink /proc/1/ns/mnt)"
+          [ -n "$ga" ] && [ "$ga" != "0" ] && echo "guest-agent mntns: $(sudo readlink /proc/$ga/ns/mnt)"
+          systemctl show guest-agent.service -p PrivateTmp -p ProtectSystem -p ProtectHome -p PrivateMounts -p MountFlags || true
+          echo "job view:"; findmnt -T "$d" -o TARGET,SOURCE,FSTYPE,OPTIONS || true
+          if [ -n "$ga" ] && [ "$ga" != "0" ]; then
+            echo "guest-agent view:"; sudo nsenter -t "$ga" -m findmnt -T "$d" -o TARGET,SOURCE,FSTYPE,OPTIONS || true
+          fi
+          echo "action summary:"; cat "$(dirname "$GITHUB_STEP_SUMMARY")"/step_summary_* 2>/dev/null | grep -v '^$' || true
           [ "$MOUNTED" = "true" ] || exit 0
-          df -h "$d" | tail -1
           if [ -f "$d/probe.bin" ]; then
             sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
             s=$(date +%s.%N)
