@@ -1,0 +1,178 @@
+name: Diag git mirror
+# Benchmark fork only: how fast a checkout served from a git mirror of this repo can be.
+on:
+  push:
+    branches: [diag/git-mirror]
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: tenki mirror timings
+    runs-on: tenki-standard-medium-4c-8g
+    timeout-minutes: 20
+    env:
+      TOKEN: ${{ github.token }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+      STALE_COMMITS: "50"
+    steps:
+      - name: Measure
+        run: |
+          set -euo pipefail
+          git --version
+          CRED=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$CRED"
+          G() { git -c protocol.version=2 -c gc.auto=0 -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $CRED" "$@"; }
+          now() { date +%s.%N; }
+          res() {
+            printf 'RESULT %-24s %8.2f s\n' "$1" "$2"
+            printf '| %s | %.2f |\n' "$1" "$2" >> "$GITHUB_STEP_SUMMARY"
+          }
+          timeit() {
+            local name=$1 s
+            shift
+            s=$(now)
+            "$@"
+            res "$name" "$(awk -v a="$s" -v b="$(now)" 'BEGIN { print b - a }')"
+          }
+          mb() { du -sm "$1" | cut -f1; }
+          printf '| step | seconds |\n| --- | ---: |\n' >> "$GITHUB_STEP_SUMMARY"
+
+          W="$RUNNER_TEMP/gm"
+          rm -rf "$W"
+          mkdir -p "$W"
+          cd "$W"
+          TARGET=$(G ls-remote "$REPO_URL" refs/heads/main | cut -f1)
+          OLD=$(curl -fsS -H "Authorization: Bearer $TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/commits?sha=$TARGET&per_page=$((STALE_COMMITS + 1))" \
+            | jq -r ".[$STALE_COMMITS].sha")
+          echo "target=$TARGET old=$OLD"
+
+          # A. What actions/checkout does today, on this VM.
+          git init -q base-full
+          cd base-full
+          timeit base_full_fetch G fetch -q --prune --no-recurse-submodules "$REPO_URL" \
+            '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+          echo "RESULT base_full_objects_mb $(mb .git/objects)"
+          timeit base_full_checkout git checkout -q --force "$TARGET"
+          cd "$W"
+          rm -rf base-full
+
+          git init -q base-shallow
+          cd base-shallow
+          timeit base_shallow_fetch G fetch -q --no-tags --prune --no-recurse-submodules --depth=1 "$REPO_URL" "$TARGET"
+          echo "RESULT base_shallow_objects_mb $(mb .git/objects)"
+          timeit base_shallow_checkout git checkout -q --force "$TARGET"
+          cd "$W"
+          rm -rf base-shallow
+
+          # B. A bare mirror whose main is STALE_COMMITS behind, as if last synced a while ago.
+          git init -q --bare mirror.git
+          timeit mirror_hydrate G -C mirror.git fetch -q --no-tags "$REPO_URL" "+$OLD:refs/heads/main"
+          git -C mirror.git symbolic-ref HEAD refs/heads/main
+          timeit mirror_commit_graph git -C mirror.git commit-graph write --reachable --no-progress
+          echo "RESULT mirror_mb $(mb mirror.git)"
+
+          # C. Shallow checkout with the stale mirror as alternate: GitHub should send only the delta.
+          git init -q ws-shallow
+          cd ws-shallow
+          echo "$W/mirror.git/objects" > .git/objects/info/alternates
+          timeit warm_shallow_fetch G -c core.alternateRefsCommand=true fetch -q --no-tags --prune \
+            --no-recurse-submodules --depth=1 --negotiation-tip="$OLD" "$REPO_URL" "$TARGET"
+          echo "RESULT warm_shallow_objects_mb $(mb .git/objects)"
+          timeit warm_shallow_checkout git checkout -q --force "$TARGET"
+          cd "$W"
+          rm -rf ws-shallow
+
+          # D. Full history: sync the mirror, copy its refs locally, check out.
+          timeit sync_ls_remote G -C mirror.git ls-remote --heads --tags "$REPO_URL" > /dev/null
+          before=$(mb mirror.git)
+          timeit sync_fetch G -C mirror.git -c fetch.negotiationAlgorithm=skipping -c fetch.unpackLimit=1 \
+            fetch -q --no-tags --negotiation-tip="$OLD" "$REPO_URL" '+refs/heads/main:refs/heads/main'
+          echo "RESULT sync_delta_mb $(( $(mb mirror.git) - before ))"
+          git init -q ws-full
+          cd ws-full
+          echo "$W/mirror.git/objects" > .git/objects/info/alternates
+          timeit warm_full_ref_copy git fetch -q --prune --no-tags --no-recurse-submodules "$W/mirror.git" \
+            '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+          timeit warm_full_checkout git checkout -q --force "$TARGET"
+          echo "RESULT warm_full_commits $(git rev-list --count HEAD)"
+          cd "$W"
+          rm -rf ws-full
+
+          # E. Full history fetched from GitHub with the synced mirror as alternate, no local ref copy.
+          git init -q ws-full-gh
+          cd ws-full-gh
+          echo "$W/mirror.git/objects" > .git/objects/info/alternates
+          timeit warm_full_gh_fetch G fetch -q --prune --no-recurse-submodules "$REPO_URL" \
+            '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+          echo "RESULT warm_full_gh_objects_mb $(mb .git/objects)"
+          timeit warm_full_gh_checkout git checkout -q --force "$TARGET"
+
+  sticky:
+    name: tenki sticky ${{ matrix.commit }}
+    runs-on: tenki-standard-medium-4c-8g
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: [auto, never]
+    steps:
+      - name: Start clock
+        run: echo "T0=$(date +%s.%N)" >> "$GITHUB_ENV"
+      - name: Mount sticky disk
+        id: sd
+        uses: LuxorLabs/stickydisk@v1
+        with:
+          key: checkout-probe
+          path: ~/.cache/checkout-probe
+          commit: ${{ matrix.commit }}
+      - name: Report
+        env:
+          MOUNTED: ${{ steps.sd.outputs.mounted }}
+          SOURCE: ${{ steps.sd.outputs.source }}
+          GENERATION: ${{ steps.sd.outputs.generation }}
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          set -euo pipefail
+          echo "RESULT sticky_mount_$COMMIT $(awk -v a="$T0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }') s mounted=$MOUNTED source=$SOURCE generation=${GENERATION:-none}"
+          d="$HOME/.cache/checkout-probe"
+          [ "$MOUNTED" = "true" ] || exit 0
+          df -h "$d" | tail -1
+          if [ -f "$d/probe.bin" ]; then
+            sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
+            s=$(date +%s.%N)
+            dd if="$d/probe.bin" of=/dev/null bs=4M iflag=direct status=none
+            echo "RESULT sticky_read_256mb_$COMMIT $(awk -v a="$s" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }') s"
+          elif [ "$COMMIT" = "auto" ]; then
+            dd if=/dev/urandom of="$d/probe.bin" bs=4M count=64 status=none
+            sync
+            echo "wrote probe.bin"
+          fi
+
+  blacksmith:
+    name: blacksmith ${{ matrix.kind }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: full
+            depth: 0
+          - kind: shallow
+            depth: 1
+    steps:
+      - name: Start clock
+        run: echo "T0=$(date +%s.%N)" >> "$GITHUB_ENV"
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: main
+          fetch-depth: ${{ matrix.depth }}
+      - name: Report
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          echo "RESULT blacksmith_checkout_$KIND $(awk -v a="$T0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.2f", b - a }') s"
+          echo "RESULT blacksmith_commits_$KIND $(git rev-list --count HEAD)"
