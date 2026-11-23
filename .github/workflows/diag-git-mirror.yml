@@ -96,8 +96,10 @@ jobs:
           # D. Full history: sync the mirror, copy its refs locally, check out.
           lsr() { G -C mirror.git ls-remote --heads --tags "$1" > /dev/null; }
           timeit sync_ls_remote lsr "$REPO_URL"
-          timeit upstream_ls_remote lsr https://github.com/NousResearch/hermes-agent
-          echo "RESULT upstream_refs $(G ls-remote --heads --tags https://github.com/NousResearch/hermes-agent | wc -l)"
+          # Upstream is public; no token, and a failure here must not stop the run.
+          lsr_anon() { git ls-remote --heads --tags "$1" > /dev/null; }
+          timeit upstream_ls_remote lsr_anon https://github.com/NousResearch/hermes-agent || true
+          echo "RESULT upstream_refs $(git ls-remote --heads --tags https://github.com/NousResearch/hermes-agent | wc -l || true)"
           before=$(mb mirror.git)
           timeit sync_fetch G -C mirror.git -c fetch.negotiationAlgorithm=skipping -c fetch.unpackLimit=1 \
             fetch -q --no-tags --negotiation-tip="$OLD" "$REPO_URL" '+refs/heads/main:refs/heads/main'
