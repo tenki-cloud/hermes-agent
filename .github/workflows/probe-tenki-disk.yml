@@ -1,0 +1,116 @@
+name: Probe Tenki disk
+
+on:
+  push:
+    branches: [probe/tenki-disk]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe tenki-standard-xlarge-32c-64g
+    runs-on: tenki-standard-xlarge-32c-64g
+    timeout-minutes: 45
+    steps:
+      - name: VM shape
+        run: |
+          set +e
+          h=$(hostname -s 2>/dev/null)
+          redact() {
+            sed -u -E \
+              ${h:+-e "s/$h/<host>/g"} \
+              -e 's/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/<uuid>/g' \
+              -e 's/([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}/<mac>/g' \
+              -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/<ip>/g'
+          }
+          mkdir -p "$GITHUB_WORKSPACE"
+          {
+            echo "nproc: $(nproc)  virt: $(systemd-detect-virt)"
+            lscpu | grep -E '^(Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)|Hypervisor vendor|L3 cache):'
+            grep -m2 -E '^(cpu family|model)\s' /proc/cpuinfo
+            free -g
+            lsblk -d -e 1,7,43 -o NAME,SIZE,ROTA,TYPE,MODEL,TRAN
+            for d in /sys/block/vd* /sys/block/nvme* /sys/block/sd*; do
+              [ -e "$d/queue" ] || continue
+              q="$d/queue"
+              echo "${d##*/}: rotational=$(cat $q/rotational) scheduler=$(cat $q/scheduler) nr_requests=$(cat $q/nr_requests) max_hw_sectors_kb=$(cat $q/max_hw_sectors_kb) write_cache=$(cat $q/write_cache | tr ' ' '_') hw_queues=$(ls $d/mq 2>/dev/null | wc -l)"
+            done
+            findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS /
+            findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS -T "$GITHUB_WORKSPACE"
+            df -h -x squashfs -x devtmpfs -x tmpfs
+            echo "dmi system-manufacturer: $(sudo dmidecode -s system-manufacturer 2>&1 | head -1)"
+            echo "dmi system-product-name: $(sudo dmidecode -s system-product-name 2>&1 | head -1)"
+          } 2>&1 | redact
+
+      - name: Install fio
+        run: |
+          if ! command -v fio >/dev/null || ! command -v jq >/dev/null; then
+            sudo timeout 300 apt-get update -qq >/dev/null 2>&1
+            sudo timeout 300 apt-get install -y -qq fio jq >/dev/null 2>&1 || { echo "apt-get install failed"; exit 1; }
+          fi
+          fio --version
+          jq --version
+
+      - name: fio with direct I/O
+        run: |
+          set +e
+          set -o pipefail
+          h=$(hostname -s 2>/dev/null)
+          redact() {
+            sed -u -E \
+              ${h:+-e "s/$h/<host>/g"} \
+              -e 's/[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/<uuid>/g' \
+              -e 's/([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}/<mac>/g' \
+              -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/<ip>/g'
+          }
+          {
+            d="$GITHUB_WORKSPACE/fio"; mkdir -p "$d"; f="$d/fio.dat"
+
+            # Test file: at most 300 GiB, guest free space minus 20 GiB, and 25% of the host thin pool's free space.
+            # Host caps as of 2026-12-09, from the fullest root disk pool: EPYC 9575F hosts 2560 GiB pools, <=15% used;
+            # Ryzen 9 9950X hosts ~814 GiB pools, <=37% used. Other hosts get 100 GiB.
+            model=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p')
+            case "$model" in
+              *"EPYC 9575F"*) host_cap=544 ;;
+              *"Ryzen 9 9950X"*) host_cap=128 ;;
+              *) host_cap=100 ;;
+            esac
+            avail=$(df -B1G --output=avail "$d" | tail -1 | tr -d ' ')
+            guest_cap=$((avail - 20))
+            size=300
+            [ "$guest_cap" -lt "$size" ] && size=$guest_cap
+            [ "$host_cap" -lt "$size" ] && size=$host_cap
+            size=$((size / 4 * 4))
+            echo "test file size: ${size} GiB (limits: 300; guest free ${avail} - 20 = ${guest_cap}; host pool cap ${host_cap})"
+            if [ "$size" -lt 16 ]; then echo "not enough free space for the test file"; exit 1; fi
+            quarter=$((size / 4))
+
+            base="--filename=$f --direct=1 --ioengine=libaio --group_reporting --output-format=json --randrepeat=0"
+            ctx() { echo; echo "== $1  $(date -u +%H:%M:%S) UTC"; lscpu | grep '^Model name:'; free -g | head -2; }
+            show() {
+              jq -r --arg n "$1" '
+                .jobs[0] as $j
+                | (if $j.read.io_bytes > 0 then $j.read else $j.write end) as $s
+                | "\($n): MB/s=\($s.bw_bytes / 1e6 | floor) IOPS=\($s.iops | floor) clat_us mean=\($s.clat_ns.mean / 100 | floor / 10) p10=\($s.clat_ns.percentile["10.000000"] / 1e3) p50=\($s.clat_ns.percentile["50.000000"] / 1e3) p90=\($s.clat_ns.percentile["90.000000"] / 1e3) p99=\($s.clat_ns.percentile["99.000000"] / 1e3) runtime_s=\($s.runtime / 1000)"
+                  + (if ($j.sync.total_ios // 0) > 0
+                     then " fsync_us mean=\($j.sync.lat_ns.mean / 100 | floor / 10) p50=\($j.sync.lat_ns.percentile["50.000000"] / 1e3) p99=\($j.sync.lat_ns.percentile["99.000000"] / 1e3)"
+                     else "" end)' "$d/$1.json"
+            }
+            run() {
+              n=$1; shift
+              ctx "$n"
+              fio --name="$n" $base "$@" > "$d/$n.json" || { echo "fio $n failed"; tail -5 "$d/$n.json"; }
+              show "$n"
+            }
+            df -h "$d" | tail -1
+            run seq-write-fill    --rw=write     --bs=1M --iodepth=32 --size=${size}G
+            sleep 20
+            run seq-read-qd32x4   --rw=read      --bs=1M --iodepth=32 --numjobs=4 --size=${quarter}G --offset_increment=${quarter}G --runtime=60
+            run rand-read-qd32x8  --rw=randread  --bs=4k --iodepth=32 --numjobs=8 --size=${size}G --time_based --runtime=60
+            run rand-read-qd1     --rw=randread  --bs=4k --iodepth=1 --size=${size}G --time_based --runtime=60
+            run rand-write-qd32x8 --rw=randwrite --bs=4k --iodepth=32 --numjobs=8 --size=${size}G --time_based --runtime=60
+            run fsync-write-qd1   --rw=randwrite --bs=4k --iodepth=1 --fsync=1 --size=${size}G --time_based --runtime=60
+            ctx end
+            rm -f "$f"
+          } 2>&1 | redact
