@@ -1,0 +1,70 @@
+name: Probe Blacksmith disk
+
+on:
+  push:
+    branches: [probe/blacksmith-disk]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe blacksmith-32vcpu-ubuntu-2404
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - name: VM shape
+        run: |
+          set +e
+          echo "nproc: $(nproc)  virt: $(systemd-detect-virt)"
+          lscpu | grep -E '^(Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)|Hypervisor vendor|L3 cache):'
+          grep -m2 -E '^(cpu family|model)\s' /proc/cpuinfo
+          free -g
+          lsblk -d -e 1,7,43 -o NAME,SIZE,ROTA,TYPE,MODEL,TRAN
+          for d in /sys/block/vd* /sys/block/nvme* /sys/block/sd*; do
+            [ -e "$d/queue" ] || continue
+            q="$d/queue"
+            echo "${d##*/}: rotational=$(cat $q/rotational) scheduler=$(cat $q/scheduler) nr_requests=$(cat $q/nr_requests) max_hw_sectors_kb=$(cat $q/max_hw_sectors_kb) write_cache=$(cat $q/write_cache | tr ' ' '_') hw_queues=$(ls $d/mq 2>/dev/null | wc -l)"
+          done
+          findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS /
+          findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS -T "$GITHUB_WORKSPACE"
+          df -h -x squashfs -x devtmpfs -x tmpfs
+          echo "dmi system-manufacturer: $(sudo dmidecode -s system-manufacturer 2>&1 | head -1)"
+          echo "dmi system-product-name: $(sudo dmidecode -s system-product-name 2>&1 | head -1)"
+
+      - name: Install fio
+        run: |
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq fio jq >/dev/null
+          fio --version
+
+      - name: fio on a 300 GiB file with direct I/O
+        run: |
+          set +e
+          d="$GITHUB_WORKSPACE/fio"; mkdir -p "$d"; f="$d/fio.dat"
+          base="--filename=$f --direct=1 --ioengine=libaio --group_reporting --output-format=json --randrepeat=0"
+          ctx() { echo; echo "== $1"; lscpu | grep '^Model name:'; free -g | head -2; }
+          show() {
+            jq -r --arg n "$1" '
+              .jobs[0] as $j
+              | (if $j.read.io_bytes > 0 then $j.read else $j.write end) as $s
+              | "\($n): MB/s=\($s.bw_bytes / 1e6 | floor) IOPS=\($s.iops | floor) clat_us mean=\($s.clat_ns.mean / 100 | floor / 10) p50=\($s.clat_ns.percentile["50.000000"] / 1e3) p99=\($s.clat_ns.percentile["99.000000"] / 1e3) runtime_s=\($s.runtime / 1000)"
+                + (if ($j.sync.total_ios // 0) > 0
+                   then " fsync_us mean=\($j.sync.lat_ns.mean / 100 | floor / 10) p50=\($j.sync.lat_ns.percentile["50.000000"] / 1e3) p99=\($j.sync.lat_ns.percentile["99.000000"] / 1e3)"
+                   else "" end)' "$d/$1.json"
+          }
+          run() {
+            n=$1; shift
+            ctx "$n"
+            fio --name="$n" $base "$@" > "$d/$n.json" || { echo "fio $n failed"; tail -5 "$d/$n.json"; }
+            show "$n"
+          }
+          df -h "$d" | tail -1
+          run seq-write-fill    --rw=write     --bs=1M --iodepth=32 --size=300G
+          sleep 20
+          run seq-read-qd32x4   --rw=read      --bs=1M --iodepth=32 --numjobs=4 --size=75G --offset_increment=75G --runtime=120
+          run rand-read-qd32x8  --rw=randread  --bs=4k --iodepth=32 --numjobs=8 --size=300G --time_based --runtime=60
+          run rand-read-qd1     --rw=randread  --bs=4k --iodepth=1 --size=300G --time_based --runtime=60
+          run rand-write-qd32x8 --rw=randwrite --bs=4k --iodepth=32 --numjobs=8 --size=300G --time_based --runtime=120
+          run fsync-write-qd1   --rw=randwrite --bs=4k --iodepth=1 --fsync=1 --size=300G --time_based --runtime=60
+          ctx end
+          rm -f "$f"
